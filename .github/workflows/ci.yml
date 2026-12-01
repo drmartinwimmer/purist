@@ -162,26 +162,45 @@ jobs:
           if [ "$UPDATE_TYPE" = "version-update:semver-patch" ] || [ "$UPDATE_TYPE" = "version-update:semver-minor" ]; then
             SHOULD_MERGE=true
           elif echo "$UPDATED_DEPS_JSON" | jq -e '
-            map(select((.newVersion // "") | test("^[0-9a-f]{40}$") | not))
-            | length > 0 and all(.updateType == "version-update:semver-patch" or .updateType == "version-update:semver-minor")
+            length > 0 and all(
+              (.dependencyGroup == "rust-toolchain" and ((.newVersion // "") | test("^[0-9a-f]{40}$")))
+              or .updateType == "version-update:semver-patch"
+              or .updateType == "version-update:semver-minor"
+            )
           ' > /dev/null; then
             SHOULD_MERGE=true
           fi
 
-          if [ "$SHOULD_MERGE" = "true" ]; then
-            if ! gh pr merge --auto --merge "$PR_URL"; then
-              for attempt in 1 2 3; do
-                if gh pr merge --merge "$PR_URL"; then
-                  break
-                fi
-                if [ "$attempt" -lt 3 ]; then
-                  sleep 5
-                else
-                  exit 1
-                fi
-              done
-            fi
-          else
+          if [ "$SHOULD_MERGE" != "true" ]; then
             echo "Skipping auto-merge for update type: $UPDATE_TYPE"
+            exit 0
           fi
+
+          if gh pr merge --auto --merge "$PR_URL"; then
+            exit 0
+          fi
+
+          for attempt in 1 2 3; do
+            MERGE_STATE=$(gh pr view "$PR_URL" --json mergeStateStatus --jq '.mergeStateStatus')
+            if [ "$MERGE_STATE" = "BEHIND" ] || [ "$MERGE_STATE" = "DIRTY" ]; then
+              echo "::warning::Skipping immediate merge because PR is $MERGE_STATE relative to main; update or rebase the branch to retry."
+              exit 0
+            fi
+
+            if gh pr merge --merge "$PR_URL"; then
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+
+          MERGE_STATE=$(gh pr view "$PR_URL" --json mergeStateStatus --jq '.mergeStateStatus')
+          if [ "$MERGE_STATE" = "BEHIND" ] || [ "$MERGE_STATE" = "DIRTY" ]; then
+            echo "::warning::Skipping immediate merge because PR is $MERGE_STATE relative to main; update or rebase the branch to retry."
+            exit 0
+          fi
+
+          exit 1
 
