@@ -4,6 +4,7 @@ multi-ecosystem-groups:
   rust-toolchain:
     schedule:
       interval: "weekly"
+      day: "tuesday"
     commit-message:
       prefix: "ci"
       include: "scope"
@@ -13,18 +14,34 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "wednesday"
     commit-message:
       prefix: "chore"
       include: "scope"
+    groups:
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
     open-pull-requests-limit: 10
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "thursday"
     commit-message:
       prefix: "ci"
       include: "scope"
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
     open-pull-requests-limit: 10
 
   - package-ecosystem: "rust-toolchain"
