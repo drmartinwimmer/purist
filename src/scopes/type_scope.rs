@@ -41,6 +41,14 @@ impl TypeScope {
         })
     }
 
+    /// Returns the name of the current struct if directly inside a struct definition.
+    pub(crate) fn current_struct_name(&self) -> Option<&str> {
+        match self.stack.last() {
+            Some(ContainerKind::Struct(name)) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
     /// Returns the name of the current enum if inside an enum definition.
     pub(crate) fn current_enum_name(&self) -> Option<&str> {
         self.stack.iter().rev().find_map(|c| match c {
