@@ -127,14 +127,38 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v23
 
-      - name: Cache Nix builds
-        uses: DeterminateSystems/magic-nix-cache-action@v15
-
       - name: Check Nix flake
         run: nix flake check
 
       - name: Build Nix package
         run: nix build
+
+      - name: Verify direnv in standard checkout and secondary workspace
+        run: |
+          nix shell --inputs-from . nixpkgs#direnv --command bash -euo pipefail -c '
+            direnv allow .
+            direnv exec . bash -euo pipefail -c "
+              test -n \"\${IN_NIX_SHELL:-}\"
+              rustc --version
+              cargo-audit --version
+              taplo --version
+              prettier --version
+            "
+
+            workspace_dir=".workspaces/ci-direnv-test"
+            trap "rm -rf .workspaces" EXIT
+            mkdir -p "$workspace_dir"
+            cp .envrc flake.nix flake.lock rust-toolchain.toml "$workspace_dir/"
+
+            direnv allow "$workspace_dir"
+            direnv exec "$workspace_dir" bash -euo pipefail -c "
+              test -n \"\${IN_NIX_SHELL:-}\"
+              rustc --version
+              cargo-audit --version
+              taplo --version
+              prettier --version
+            "
+          '
 
   auto-merge:
     name: Dependabot Auto-Merge
@@ -163,7 +187,8 @@ jobs:
             SHOULD_MERGE=true
           elif echo "$UPDATED_DEPS_JSON" | jq -e '
             length > 0 and all(
-              (.dependencyGroup == "rust-toolchain" and ((.newVersion // "") | test("^[0-9a-f]{40}$")))
+              .packageEcosystem == "nix"
+              or (.dependencyGroup == "rust-toolchain" and ((.newVersion // "") | test("^[0-9a-f]{40}$")))
               or .updateType == "version-update:semver-patch"
               or .updateType == "version-update:semver-minor"
             )
@@ -176,7 +201,7 @@ jobs:
             exit 0
           fi
 
-          if gh pr merge --auto --merge "$PR_URL"; then
+          if gh pr merge --auto --squash "$PR_URL"; then
             exit 0
           fi
 
@@ -187,7 +212,7 @@ jobs:
               exit 0
             fi
 
-            if gh pr merge --merge "$PR_URL"; then
+            if gh pr merge --squash "$PR_URL"; then
               exit 0
             fi
 

@@ -2,8 +2,11 @@
   description = "Fast purist AST linter for enforcing strict Rust code hygiene";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-    rust-overlay.url = "github:oxalica/rust-overlay";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -32,19 +35,38 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
         };
+        devShell = pkgs.mkShell {
+          buildInputs = with pkgs; [
+            toolchain
+            cargo-audit
+            taplo
+            prettier
+          ];
+        };
       in
       {
-        # Development shell
-        devShells.default =
-          with pkgs;
-          mkShell {
-            buildInputs = [
-              toolchain
-              (cargo-audit.override { inherit rustPlatform; })
-              taplo
-              prettier
-            ];
-          };
+        devShells.default = devShell;
+
+        checks = {
+          inherit devShell;
+          envrc =
+            pkgs.runCommand "check-envrc"
+              {
+                nativeBuildInputs = [
+                  pkgs.shellcheck
+                  toolchain
+                ];
+              }
+              ''
+                shellcheck -s bash ${./.envrc}
+                grep -q 'strict_env' ${./.envrc}
+                grep -q 'watch_file rust-toolchain.toml' ${./.envrc}
+                grep -q 'IN_NIX_SHELL' ${./.envrc}
+                rustc --version
+                cargo --version
+                touch "$out"
+              '';
+        };
 
         packages = {
           default = puristPackage;
