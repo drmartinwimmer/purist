@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/drmartinwimmer/purist/compare/purist-derive-v0.12.0...purist-derive-v0.13.0) (2026-12-14)
+
+
+### Miscellaneous Chores
+
+* **purist-derive:** Synchronize purist-workspace versions
+
 ## [0.12.0](https://github.com/drmartinwimmer/purist/compare/purist-derive-v0.11.0...purist-derive-v0.12.0) (2026-11-17)
 
 
