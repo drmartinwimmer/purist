@@ -2,16 +2,14 @@
 //!
 //! ## What This Rule Does
 //! Forbids manual iteration over collections of child AST nodes (such as struct fields, enum variants,
-//! match arms, or file items) inside container visitor hooks within `syn::visit::Visit` or `VisitMut`
-//! implementations, as well as in standalone AST inspection functions and lint rules.
+//! match arms, impl/trait/module items, or multi-variant file item dispatch) inside `syn::visit::Visit`
+//! / `VisitMut` implementations and standalone AST inspection functions.
 //!
 //! ## Why This Rule Exists
-//! Iterating over child collections directly (such as `for field in &item_struct.fields`)
-//! bypasses the visitor pattern's recursive traversal. This prevents child attributes
-//! (such as `#[expect(...)]` or field visibility) from being handled uniformly,
-//! breaks lexical scope tracking for child nodes, causes duplicate inspection logic across rules,
-//! and misses nested definitions (e.g. structs inside modules or functions).
-//! AST analyses should delegate to specialized leaf visitor hooks (`visit_field`, `visit_variant`, `visit_arm`).
+//! Iterating over child collections directly (such as `for field in &item_struct.fields` or
+//! destructured `Fields::Named`) bypasses the visitor pattern's recursive traversal, misses nested
+//! definitions, and breaks uniform attribute/scope handling. AST analyses should delegate to
+//! specialized visitor hooks (`visit_field`, `visit_variant`, `visit_arm`, `visit_impl_item`, etc.).
 //!
 //! ## Non-Compliant Example
 //! ```rust,ignore
@@ -19,17 +17,6 @@
 //!     fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
 //!         for field in &item_struct.fields {
 //!             self.check_field(field);
-//!         }
-//!     }
-//! }
-//!
-//! // Also non-compliant: manual AST looping in check_file or standalone functions
-//! fn check_file(&self, ctx: &LintContext<'_>, file: &syn::File) {
-//!     for item in &file.items {
-//!         if let Item::Struct(item_struct) = item {
-//!             for field in &item_struct.fields {
-//!                 inspect_field(field);
-//!             }
 //!         }
 //!     }
 //! }
@@ -48,12 +35,12 @@
 use super::common::{has_suppression_attribute, path_ends_with_ident};
 use crate::diagnostics::Span;
 use crate::engine::LintContext;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Expr, ExprForLoop, ExprMethodCall, FnArg, ImplItemFn, ItemFn, ItemImpl, Pat, PatTupleStruct,
-    Type,
+    Expr, ExprForLoop, ExprLet, ExprMatch, ExprMethodCall, FnArg, ImplItemFn, ItemFn, ItemImpl,
+    Local, Pat, PatTupleStruct, Type, UnOp,
 };
 
 /// Rule enforcing granular visitor hooks over manual child collection iteration.
@@ -70,13 +57,11 @@ impl GranularVisitorHooksRule {
             diagnostics: Vec::new(),
             in_visitor_impl: false,
         };
-
         visitor.visit_file(file);
         visitor.diagnostics
     }
 }
 
-/// Visitor that inspects functions and methods for manual child AST collection iteration loops.
 struct AstHookScanner<'a> {
     ctx: &'a LintContext<'a>,
     diagnostics: Vec<GranularVisitorHooksDiagnostic>,
@@ -88,14 +73,12 @@ impl<'ast> Visit<'ast> for AstHookScanner<'_> {
         if has_suppression_attribute(&item_impl.attrs, "granular_visitor_hooks") {
             return;
         }
-
-        let is_visitor = is_visit_impl(item_impl);
-        let prev_visitor = self.in_visitor_impl;
-        self.in_visitor_impl = is_visitor;
-
+        let prev = self.in_visitor_impl;
+        self.in_visitor_impl = item_impl.trait_.as_ref().is_some_and(|(path, _)| {
+            path_ends_with_ident(path, "Visit") || path_ends_with_ident(path, "VisitMut")
+        });
         visit::visit_item_impl(self, item_impl);
-
-        self.in_visitor_impl = prev_visitor;
+        self.in_visitor_impl = prev;
     }
 
     fn visit_impl_item_fn(&mut self, impl_fn: &'ast ImplItemFn) {
@@ -116,114 +99,158 @@ impl<'ast> Visit<'ast> for AstHookScanner<'_> {
 impl AstHookScanner<'_> {
     fn inspect_fn(&mut self, sig: &syn::Signature, block: &syn::Block, in_visitor: bool) {
         let fn_name = sig.ident.to_string();
-        let in_visitor_file_hook = in_visitor && fn_name == "visit_file";
+        let mut checker = AstChildLoopChecker {
+            bindings: collect_param_bindings(sig),
+            in_visitor_file_hook: in_visitor && fn_name == "visit_file",
+            found_violations: Vec::new(),
+        };
+        checker.visit_block(block);
 
-        let mut loop_checker = AstChildLoopChecker::new(sig, in_visitor_file_hook);
-        loop_checker.visit_block(block);
-
-        for (span, hook_name, description) in loop_checker.found_violations {
-            let diag_span = self.ctx.to_span(span);
+        for (span, hook_name, description) in checker.found_violations {
             self.diagnostics.push(GranularVisitorHooksDiagnostic {
                 description: description.to_string(),
                 fn_name: fn_name.clone(),
                 hook_name: hook_name.to_string(),
-                span: diag_span,
+                span: self.ctx.to_span(span),
             });
         }
     }
 }
 
-/// Checks whether an implementation block implements `Visit` or `VisitMut`.
-fn is_visit_impl(item_impl: &ItemImpl) -> bool {
-    item_impl.trait_.as_ref().is_some_and(|(path, _)| {
-        path_ends_with_ident(path, "Visit") || path_ends_with_ident(path, "VisitMut")
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AstNodeKind {
+    Struct,
+    Enum,
+    Match,
+    File,
+    Impl,
+    Trait,
+    Mod,
+    FieldsNamed,
+    FieldsUnnamed,
+    FieldCollection,
+    ModItems,
 }
 
-/// AST inspector looking for manual loops over child AST collections.
+const PARAM_TYPE_KINDS: &[(&str, AstNodeKind)] = &[
+    ("ItemStruct", AstNodeKind::Struct),
+    ("ItemEnum", AstNodeKind::Enum),
+    ("ExprMatch", AstNodeKind::Match),
+    ("File", AstNodeKind::File),
+    ("ItemImpl", AstNodeKind::Impl),
+    ("ItemTrait", AstNodeKind::Trait),
+    ("ItemMod", AstNodeKind::Mod),
+    ("FieldsNamed", AstNodeKind::FieldsNamed),
+    ("FieldsUnnamed", AstNodeKind::FieldsUnnamed),
+];
+
+const PAT_VARIANT_KINDS: &[(&str, &str, AstNodeKind)] = &[
+    ("Item", "Struct", AstNodeKind::Struct),
+    ("Item", "Enum", AstNodeKind::Enum),
+    ("Item", "Impl", AstNodeKind::Impl),
+    ("Item", "Trait", AstNodeKind::Trait),
+    ("Item", "Mod", AstNodeKind::Mod),
+    ("Expr", "Match", AstNodeKind::Match),
+    ("Fields", "Named", AstNodeKind::FieldsNamed),
+    ("Fields", "Unnamed", AstNodeKind::FieldsUnnamed),
+];
+
 struct AstChildLoopChecker {
-    struct_bindings: HashSet<String>,
-    enum_bindings: HashSet<String>,
-    match_bindings: HashSet<String>,
-    file_bindings: HashSet<String>,
+    bindings: HashMap<String, AstNodeKind>,
     in_visitor_file_hook: bool,
     found_violations: Vec<(proc_macro2::Span, &'static str, &'static str)>,
 }
 
 impl AstChildLoopChecker {
-    fn new(sig: &syn::Signature, in_visitor_file_hook: bool) -> Self {
-        let mut struct_bindings = HashSet::new();
-        let mut enum_bindings = HashSet::new();
-        let mut match_bindings = HashSet::new();
-        let mut file_bindings = HashSet::new();
-        collect_ast_param_bindings(
-            sig,
-            &mut struct_bindings,
-            &mut enum_bindings,
-            &mut match_bindings,
-            &mut file_bindings,
-        );
-
-        Self {
-            struct_bindings,
-            enum_bindings,
-            match_bindings,
-            file_bindings,
-            in_visitor_file_hook,
-            found_violations: Vec::new(),
+    fn check_loop_ast_child_iteration(
+        &mut self,
+        expr: &Expr,
+        span: proc_macro2::Span,
+        multi_item_match: bool,
+    ) {
+        if let Some((receiver, field)) = extract_field_access(expr) {
+            let kind = resolve_node_kind(&receiver, &self.bindings);
+            let violation = match (field.as_str(), kind) {
+                ("fields", Some(AstNodeKind::Struct))
+                | ("named", Some(AstNodeKind::FieldsNamed))
+                | ("unnamed", Some(AstNodeKind::FieldsUnnamed)) => {
+                    Some(("visit_field", "struct fields"))
+                }
+                ("variants", Some(AstNodeKind::Enum)) => Some(("visit_variant", "enum variants")),
+                ("arms", Some(AstNodeKind::Match)) => Some(("visit_arm", "match arms")),
+                ("items", Some(AstNodeKind::Impl)) => Some(("visit_impl_item", "impl items")),
+                ("items", Some(AstNodeKind::Trait)) => Some(("visit_trait_item", "trait items")),
+                ("items", Some(AstNodeKind::File))
+                    if self.in_visitor_file_hook
+                        || (multi_item_match
+                            && self.bindings.get(&receiver) == Some(&AstNodeKind::File)) =>
+                {
+                    Some(("visit_item", "file items"))
+                }
+                ("content", Some(AstNodeKind::Mod)) => {
+                    Some(("visit_item_mod", "inline module items"))
+                }
+                _ => None,
+            };
+            if let Some((hook, desc)) = violation {
+                self.found_violations.push((span, hook, desc));
+            }
+            return;
         }
-    }
 
-    fn check_loop_expression(&mut self, expr: &Expr, span: proc_macro2::Span) {
-        if let Some((receiver, field_name)) = extract_field_access(expr) {
-            match field_name.as_str() {
-                "fields" if is_ast_struct_receiver(&receiver, &self.struct_bindings) => {
+        if let Some(root) = extract_root_ident(expr) {
+            match self.bindings.get(&root) {
+                Some(AstNodeKind::FieldCollection) => {
                     self.found_violations
                         .push((span, "visit_field", "struct fields"));
                 }
-                "variants" if is_ast_enum_receiver(&receiver, &self.enum_bindings) => {
+                Some(AstNodeKind::ModItems) => {
                     self.found_violations
-                        .push((span, "visit_variant", "enum variants"));
-                }
-                "arms" if is_ast_match_receiver(&receiver, &self.match_bindings) => {
-                    self.found_violations
-                        .push((span, "visit_arm", "match arms"));
-                }
-                "items"
-                    if self.in_visitor_file_hook
-                        && is_ast_file_receiver(&receiver, &self.file_bindings) =>
-                {
-                    self.found_violations
-                        .push((span, "visit_item", "file items"));
+                        .push((span, "visit_item_mod", "inline module items"));
                 }
                 _ => {}
             }
         }
     }
+
+    fn record_derived_binding(&mut self, pat: &Pat, init_expr: &Expr) {
+        let Some((receiver, field)) = extract_field_access(init_expr) else {
+            return;
+        };
+        let kind = resolve_node_kind(&receiver, &self.bindings);
+        if field == "fields" && kind == Some(AstNodeKind::Struct) {
+            if let Some(ident) = extract_pat_ident(pat) {
+                self.bindings.insert(ident, AstNodeKind::FieldCollection);
+            }
+        } else if field == "content"
+            && kind == Some(AstNodeKind::Mod)
+            && let Some(ident) = extract_mod_items_ident(pat)
+        {
+            self.bindings.insert(ident, AstNodeKind::ModItems);
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for AstChildLoopChecker {
+    fn visit_local(&mut self, local: &'ast Local) {
+        if let Some(init) = &local.init {
+            self.record_derived_binding(&local.pat, &init.expr);
+        }
+        visit::visit_local(self, local);
+    }
+
+    fn visit_expr_let(&mut self, expr_let: &'ast ExprLet) {
+        self.record_derived_binding(&expr_let.pat, &expr_let.expr);
+        visit::visit_expr_let(self, expr_let);
+    }
+
     fn visit_pat_tuple_struct(&mut self, pat: &'ast PatTupleStruct) {
-        if path_ends_with_ident(&pat.path, "Struct") && path_segment_contains(&pat.path, "Item") {
+        if let Some(&(_, _, kind)) = PAT_VARIANT_KINDS.iter().find(|&&(enum_seg, var_seg, _)| {
+            path_ends_with_ident(&pat.path, var_seg) && path_segment_contains(&pat.path, enum_seg)
+        }) {
             for elem in &pat.elems {
-                if let Pat::Ident(pi) = elem {
-                    self.struct_bindings.insert(pi.ident.to_string());
-                }
-            }
-        } else if path_ends_with_ident(&pat.path, "Enum")
-            && path_segment_contains(&pat.path, "Item")
-        {
-            for elem in &pat.elems {
-                if let Pat::Ident(pi) = elem {
-                    self.enum_bindings.insert(pi.ident.to_string());
-                }
-            }
-        } else if path_ends_with_ident(&pat.path, "Match")
-            && path_segment_contains(&pat.path, "Expr")
-        {
-            for elem in &pat.elems {
-                if let Pat::Ident(pi) = elem {
-                    self.match_bindings.insert(pi.ident.to_string());
+                if let Some(ident) = extract_pat_ident(elem) {
+                    self.bindings.insert(ident, kind);
                 }
             }
         }
@@ -232,137 +259,188 @@ impl<'ast> Visit<'ast> for AstChildLoopChecker {
 
     fn visit_expr_for_loop(&mut self, for_loop: &'ast ExprForLoop) {
         if !has_suppression_attribute(&for_loop.attrs, "granular_visitor_hooks") {
-            self.check_loop_expression(&for_loop.expr, for_loop.span());
+            let multi_match = extract_pat_ident(&for_loop.pat)
+                .is_some_and(|var| body_matches_multiple_items(&for_loop.body, &var));
+            self.check_loop_ast_child_iteration(&for_loop.expr, for_loop.span(), multi_match);
         }
         visit::visit_expr_for_loop(self, for_loop);
     }
 
     fn visit_expr_method_call(&mut self, method_call: &'ast ExprMethodCall) {
-        let method_name = method_call.method.to_string();
-        if method_name == "for_each"
+        if method_call.method == "for_each"
             && !has_suppression_attribute(&method_call.attrs, "granular_visitor_hooks")
         {
-            self.check_loop_expression(&method_call.receiver, method_call.span());
+            self.check_loop_ast_child_iteration(&method_call.receiver, method_call.span(), false);
         }
         visit::visit_expr_method_call(self, method_call);
     }
 }
 
-/// Populates AST node bindings from function parameters.
-fn collect_ast_param_bindings(
-    sig: &syn::Signature,
-    struct_bindings: &mut HashSet<String>,
-    enum_bindings: &mut HashSet<String>,
-    match_bindings: &mut HashSet<String>,
-    file_bindings: &mut HashSet<String>,
-) {
+fn collect_param_bindings(sig: &syn::Signature) -> HashMap<String, AstNodeKind> {
+    let mut bindings = HashMap::new();
     for input in &sig.inputs {
         if let FnArg::Typed(pat_type) = input
             && let Pat::Ident(pat_ident) = &*pat_type.pat
+            && let Some(&(_, kind)) = PARAM_TYPE_KINDS
+                .iter()
+                .find(|&&(ty_name, _)| type_ends_with(&pat_type.ty, ty_name))
         {
-            let ident_str = pat_ident.ident.to_string();
-            if type_matches_ast_ident(&pat_type.ty, "ItemStruct") {
-                struct_bindings.insert(ident_str);
-            } else if type_matches_ast_ident(&pat_type.ty, "ItemEnum") {
-                enum_bindings.insert(ident_str);
-            } else if type_matches_ast_ident(&pat_type.ty, "ExprMatch") {
-                match_bindings.insert(ident_str);
-            } else if type_matches_ast_ident(&pat_type.ty, "File") {
-                file_bindings.insert(ident_str);
-            }
+            bindings.insert(pat_ident.ident.to_string(), kind);
         }
     }
+    bindings
 }
 
-/// Checks whether a type path ends with a specific AST item ident.
-fn type_matches_ast_ident(ty: &Type, target_name: &str) -> bool {
+fn type_ends_with(ty: &Type, target: &str) -> bool {
     match ty {
-        Type::Path(type_path) => path_ends_with_ident(&type_path.path, target_name),
-        Type::Reference(type_ref) => type_matches_ast_ident(&type_ref.elem, target_name),
+        Type::Path(tp) => path_ends_with_ident(&tp.path, target),
+        Type::Reference(tr) => type_ends_with(&tr.elem, target),
         _ => false,
     }
 }
 
-/// Checks whether any segment of a path matches the given name.
-fn path_segment_contains(path: &syn::Path, segment_name: &str) -> bool {
-    path.segments.iter().any(|seg| seg.ident == segment_name)
+fn resolve_node_kind(
+    receiver: &str,
+    bindings: &HashMap<String, AstNodeKind>,
+) -> Option<AstNodeKind> {
+    if let Some(&kind) = bindings.get(receiver) {
+        return Some(kind);
+    }
+    match receiver {
+        "fields_named" | "named_fields" => Some(AstNodeKind::FieldsNamed),
+        "fields_unnamed" | "unnamed_fields" => Some(AstNodeKind::FieldsUnnamed),
+        "item_struct" | "struct_item" => Some(AstNodeKind::Struct),
+        "item_enum" | "enum_item" => Some(AstNodeKind::Enum),
+        "expr_match" | "match_expr" => Some(AstNodeKind::Match),
+        "item_impl" | "impl_block" => Some(AstNodeKind::Impl),
+        "item_trait" | "trait_def" => Some(AstNodeKind::Trait),
+        "item_mod" => Some(AstNodeKind::Mod),
+        "file" => Some(AstNodeKind::File),
+        r if r.ends_with("_struct") || (r.ends_with("struct") && r != "instruct") => {
+            Some(AstNodeKind::Struct)
+        }
+        r if r.ends_with("enum") => Some(AstNodeKind::Enum),
+        r if r.ends_with("_match") || (r.ends_with("match") && r != "mismatch") => {
+            Some(AstNodeKind::Match)
+        }
+        r if r.ends_with("_impl") => Some(AstNodeKind::Impl),
+        r if r.ends_with("_trait") => Some(AstNodeKind::Trait),
+        r if r.ends_with("_mod") => Some(AstNodeKind::Mod),
+        r if r.ends_with("file") => Some(AstNodeKind::File),
+        _ => None,
+    }
 }
 
-/// Checks whether a receiver refers to a struct AST node.
-fn is_ast_struct_receiver(receiver: &str, ast_bindings: &HashSet<String>) -> bool {
-    ast_bindings.contains(receiver)
-        || receiver == "item_struct"
-        || receiver == "struct_item"
-        || receiver.ends_with("_struct")
-        || (receiver.ends_with("struct") && receiver != "instruct")
+fn path_segment_contains(path: &syn::Path, name: &str) -> bool {
+    path.segments.iter().any(|seg| seg.ident == name)
 }
 
-/// Checks whether a receiver refers to an enum AST node.
-fn is_ast_enum_receiver(receiver: &str, ast_bindings: &HashSet<String>) -> bool {
-    ast_bindings.contains(receiver)
-        || receiver == "item_enum"
-        || receiver == "enum_item"
-        || receiver.ends_with("_enum")
-        || receiver.ends_with("enum")
+fn extract_pat_ident(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(pi) => Some(pi.ident.to_string()),
+        Pat::Reference(pr) => extract_pat_ident(&pr.pat),
+        Pat::Paren(pp) => extract_pat_ident(&pp.pat),
+        _ => None,
+    }
 }
 
-/// Checks whether a receiver refers to a match AST node.
-fn is_ast_match_receiver(receiver: &str, ast_bindings: &HashSet<String>) -> bool {
-    ast_bindings.contains(receiver)
-        || receiver == "expr_match"
-        || receiver == "match_expr"
-        || receiver.ends_with("_match")
-        || (receiver.ends_with("match") && receiver != "mismatch")
+fn extract_mod_items_ident(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Reference(pr) => extract_mod_items_ident(&pr.pat),
+        Pat::Paren(pp) => extract_mod_items_ident(&pp.pat),
+        Pat::TupleStruct(pts) if path_ends_with_ident(&pts.path, "Some") => {
+            pts.elems.first().and_then(extract_mod_items_ident)
+        }
+        Pat::Tuple(pt) => pt.elems.iter().nth(1).and_then(extract_pat_ident),
+        _ => None,
+    }
 }
 
-/// Checks whether a receiver refers to a file AST node.
-fn is_ast_file_receiver(receiver: &str, ast_bindings: &HashSet<String>) -> bool {
-    ast_bindings.contains(receiver)
-        || receiver == "file"
-        || receiver.ends_with("_file")
-        || receiver.ends_with("file")
-}
-
-/// Extracts the receiver ident and accessed field name if of the form `receiver.field`.
 fn extract_field_access(expr: &Expr) -> Option<(String, String)> {
     match expr {
-        Expr::Field(field_expr) => {
-            if let syn::Member::Named(field_ident) = &field_expr.member
-                && let Some(receiver_ident) = extract_root_ident(&field_expr.base)
-            {
-                Some((receiver_ident, field_ident.to_string()))
-            } else {
-                None
-            }
+        Expr::Field(f) => {
+            let syn::Member::Named(id) = &f.member else {
+                return None;
+            };
+            Some((extract_root_ident(&f.base)?, id.to_string()))
         }
-        Expr::Reference(ref_expr) => extract_field_access(&ref_expr.expr),
-        Expr::Paren(paren_expr) => extract_field_access(&paren_expr.expr),
-        Expr::MethodCall(call) => {
-            let name = call.method.to_string();
-            if name == "iter" || name == "into_iter" {
-                extract_field_access(&call.receiver)
-            } else {
-                None
-            }
+        Expr::Reference(r) => extract_field_access(&r.expr),
+        Expr::Paren(p) => extract_field_access(&p.expr),
+        Expr::MethodCall(c)
+            if matches!(
+                c.method.to_string().as_str(),
+                "iter" | "into_iter" | "as_ref" | "as_deref"
+            ) =>
+        {
+            extract_field_access(&c.receiver)
         }
         _ => None,
     }
 }
 
-/// Recursively extracts the identifier from a simple path or field base expression.
 fn extract_root_ident(expr: &Expr) -> Option<String> {
     match expr {
-        Expr::Path(path_expr) => path_expr.path.get_ident().map(|id| id.to_string()),
-        Expr::Field(field_expr) => {
-            if let syn::Member::Named(id) = &field_expr.member {
-                Some(id.to_string())
-            } else {
-                None
+        Expr::Path(p) => p.path.get_ident().map(ToString::to_string),
+        Expr::Field(f) => match &f.member {
+            syn::Member::Named(id) => Some(id.to_string()),
+            syn::Member::Unnamed(_) => None,
+        },
+        Expr::Reference(r) => extract_root_ident(&r.expr),
+        Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => extract_root_ident(&u.expr),
+        Expr::Paren(p) => extract_root_ident(&p.expr),
+        Expr::MethodCall(c) if c.method == "iter" || c.method == "into_iter" => {
+            extract_root_ident(&c.receiver)
+        }
+        _ => None,
+    }
+}
+
+/// Returns true if `block` contains a `match <loop_var>` dispatching across 2+ `syn::Item::*` variants.
+fn body_matches_multiple_items(block: &syn::Block, loop_var: &str) -> bool {
+    struct MatchDetector<'a> {
+        loop_var: &'a str,
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for MatchDetector<'_> {
+        fn visit_expr_match(&mut self, expr_match: &'ast ExprMatch) {
+            if extract_root_ident(&expr_match.expr).as_deref() == Some(self.loop_var) {
+                let mut count = 0usize;
+                struct ArmCounter<'a>(&'a mut usize);
+                impl<'ast> Visit<'ast> for ArmCounter<'_> {
+                    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+                        *self.0 += count_item_variants(&arm.pat);
+                    }
+                }
+                visit::visit_expr_match(&mut ArmCounter(&mut count), expr_match);
+                if count >= 2 {
+                    self.found = true;
+                    return;
+                }
+            }
+            if !self.found {
+                visit::visit_expr_match(self, expr_match);
             }
         }
-        Expr::Reference(ref_expr) => extract_root_ident(&ref_expr.expr),
-        Expr::Paren(paren_expr) => extract_root_ident(&paren_expr.expr),
-        _ => None,
+    }
+
+    let mut detector = MatchDetector {
+        loop_var,
+        found: false,
+    };
+    detector.visit_block(block);
+    detector.found
+}
+
+fn count_item_variants(pat: &Pat) -> usize {
+    match pat {
+        Pat::TupleStruct(p) if path_segment_contains(&p.path, "Item") => 1,
+        Pat::Path(p) if path_segment_contains(&p.path, "Item") => 1,
+        Pat::Struct(p) if path_segment_contains(&p.path, "Item") => 1,
+        Pat::Or(p) => p.cases.iter().map(count_item_variants).sum(),
+        Pat::Reference(p) => count_item_variants(&p.pat),
+        Pat::Paren(p) => count_item_variants(&p.pat),
+        _ => 0,
     }
 }
 
@@ -383,357 +461,4 @@ pub struct GranularVisitorHooksDiagnostic {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::diagnostics::Severity;
-    use googletest::prelude::*;
-    use miette::Diagnostic;
-    use std::path::Path;
-
-    #[googletest::test]
-    fn for_loop_over_struct_fields_in_visit_item_struct_is_flagged()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-use syn::visit::Visit;
-
-struct StructVisitor;
-
-impl<'ast> Visit<'ast> for StructVisitor {
-    fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
-        for field in &item_struct.fields {
-            println!("field");
-        }
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        let diag = diags.first().ok_or("expected diagnostic")?;
-        assert_that!(
-            diag.code().map(|c| c.to_string()).unwrap_or_default(),
-            eq("purist::granular_visitor_hooks")
-        );
-        assert_that!(
-            diag.severity().unwrap_or(Severity::Warning),
-            eq(Severity::Warning)
-        );
-        assert_that!(
-            diag.to_string(),
-            contains_substring("Manual iteration over struct fields in 'visit_item_struct'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn for_loop_over_enum_variants_in_visit_item_enum_is_flagged()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-use syn::visit::Visit;
-
-struct EnumVisitor;
-
-impl<'ast> Visit<'ast> for EnumVisitor {
-    fn visit_item_enum(&mut self, item_enum: &'ast syn::ItemEnum) {
-        for variant in &item_enum.variants {
-            println!("variant");
-        }
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn for_loop_over_match_arms_in_visit_expr_match_is_flagged()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-use syn::visit::Visit;
-
-struct MatchVisitor;
-
-impl<'ast> Visit<'ast> for MatchVisitor {
-    fn visit_expr_match(&mut self, expr_match: &'ast syn::ExprMatch) {
-        for arm in &expr_match.arms {
-            println!("arm");
-        }
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn for_loop_over_file_items_in_visit_file_is_flagged() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let source = r#"
-use syn::visit::Visit;
-
-struct FileVisitor;
-
-impl<'ast> Visit<'ast> for FileVisitor {
-    fn visit_file(&mut self, file: &'ast syn::File) {
-        for item in &file.items {
-            println!("item");
-        }
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        let diag = diags.first().ok_or("expected diagnostic")?;
-        assert_that!(
-            diag.to_string(),
-            contains_substring("Manual iteration over file items in 'visit_file'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn for_loop_over_file_items_in_root_checker_is_permitted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-struct RootChecker;
-
-impl RootChecker {
-    fn check_file(&self, file: &syn::File) {
-        for item in &file.items {
-            println!("top-level item");
-        }
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn granular_hook_visit_field_is_permitted() -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-use syn::visit::{self, Visit};
-
-struct CleanVisitor;
-
-impl<'ast> Visit<'ast> for CleanVisitor {
-    fn visit_field(&mut self, field: &'ast syn::Field) {
-        println!("field");
-        visit::visit_field(self, field);
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn loop_in_non_visitor_struct_is_permitted() -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-struct Formatter;
-
-impl Formatter {
-    fn format_fields(&self, fields: &[syn::Field]) {
-        for field in fields {
-            println!("field");
-        }
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn suppressed_iteration_in_visitor_is_permitted() -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-use syn::visit::Visit;
-
-struct SuppressedVisitor;
-
-impl<'ast> Visit<'ast> for SuppressedVisitor {
-    #[expect(purist::granular_visitor_hooks, reason = "Legacy bulk field inspection")]
-    fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
-        for field in &item_struct.fields {
-            println!("field");
-        }
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn manual_struct_fields_loop_in_check_file_is_flagged() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let source = r#"
-use syn::Item;
-
-struct CustomRule;
-
-impl CustomRule {
-    fn check_file(&self, file: &syn::File) {
-        for item in &file.items {
-            if let Item::Struct(item_struct) = item {
-                for field in &item_struct.fields {
-                    println!("field");
-                }
-            }
-        }
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        let diag = diags.first().ok_or("expected diagnostic")?;
-        assert_that!(
-            diag.code().map(|c| c.to_string()).unwrap_or_default(),
-            eq("purist::granular_visitor_hooks")
-        );
-        assert_that!(
-            diag.severity().unwrap_or(Severity::Warning),
-            eq(Severity::Warning)
-        );
-        assert_that!(
-            diag.to_string(),
-            contains_substring("Manual iteration over struct fields in 'check_file'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn manual_enum_variants_loop_in_helper_fn_is_flagged() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let source = r#"
-fn validate_enum_variants(item_enum: &syn::ItemEnum) {
-    for variant in &item_enum.variants {
-        println!("variant");
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        let diag = diags.first().ok_or("expected diagnostic")?;
-        assert_that!(
-            diag.to_string(),
-            contains_substring("Manual iteration over enum variants in 'validate_enum_variants'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn manual_match_arms_loop_in_helper_fn_is_flagged() -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-fn validate_match_arms(expr_match: &syn::ExprMatch) {
-    for arm in &expr_match.arms {
-        println!("arm");
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        let diag = diags.first().ok_or("expected diagnostic")?;
-        assert_that!(
-            diag.to_string(),
-            contains_substring("Manual iteration over match arms in 'validate_match_arms'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn for_each_over_struct_fields_in_non_visitor_is_flagged()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-fn inspect_struct(item_struct: &syn::ItemStruct) {
-    item_struct.fields.iter().for_each(|f| {
-        println!("field");
-    });
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn loop_over_non_ast_struct_fields_in_function_is_permitted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-struct Canvas {
-    fields: Vec<String>,
-}
-
-fn render(canvas: &Canvas) {
-    for field in &canvas.fields {
-        println!("{field}");
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn suppressed_non_visitor_loop_is_permitted() -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[expect(purist::granular_visitor_hooks, reason = "Legacy non-visitor traversal")]
-fn inspect_struct(item_struct: &syn::ItemStruct) {
-    for field in &item_struct.fields {
-        println!("field");
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = GranularVisitorHooksRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-}
+mod tests;

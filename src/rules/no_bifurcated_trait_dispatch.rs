@@ -42,6 +42,7 @@ use super::common::{
 };
 use crate::diagnostics::Span;
 use crate::engine::LintContext;
+use crate::scopes::{TypeScope, WithTypeScope};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
@@ -72,7 +73,9 @@ impl NoBifurcatedTraitDispatchRule {
 }
 
 /// Registry of types, implemented traits, and inherent methods within the analyzed file.
+#[derive(Default, WithTypeScope)]
 struct FileTypeRegistry {
+    type_scope: TypeScope,
     local_types: HashSet<String>,
     type_to_traits: HashMap<String, HashSet<String>>,
     type_to_inherent_methods: HashMap<String, HashSet<String>>,
@@ -80,34 +83,9 @@ struct FileTypeRegistry {
 
 impl FileTypeRegistry {
     fn collect(file: &syn::File) -> Self {
-        let mut local_types = HashSet::new();
-        let mut type_to_traits: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut type_to_inherent_methods: HashMap<String, HashSet<String>> = HashMap::new();
-
-        for item in &file.items {
-            match item {
-                syn::Item::Struct(s) => {
-                    local_types.insert(s.ident.to_string());
-                }
-                syn::Item::Enum(e) => {
-                    local_types.insert(e.ident.to_string());
-                }
-                syn::Item::Impl(item_impl) => {
-                    process_item_impl(
-                        item_impl,
-                        &mut type_to_traits,
-                        &mut type_to_inherent_methods,
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        Self {
-            local_types,
-            type_to_traits,
-            type_to_inherent_methods,
-        }
+        let mut registry = Self::default();
+        registry.visit_file(file);
+        registry
     }
 
     /// Determines if two types are sibling types in this file sharing a trait or inherent method.
@@ -156,34 +134,47 @@ impl FileTypeRegistry {
     }
 }
 
-/// Helper to index implemented traits and inherent methods from an `impl` block.
-fn process_item_impl(
-    item_impl: &syn::ItemImpl,
-    type_to_traits: &mut HashMap<String, HashSet<String>>,
-    type_to_inherent_methods: &mut HashMap<String, HashSet<String>>,
-) {
-    let Some(self_ident) = extract_type_ident(&item_impl.self_ty) else {
-        return;
-    };
-    let type_name = self_ident.to_string();
-
-    if let Some((trait_path, _)) = &item_impl.trait_ {
-        if let Some(trait_ident) = path_last_ident(trait_path) {
-            type_to_traits
-                .entry(type_name)
-                .or_default()
-                .insert(trait_ident.to_string());
-        }
-        return;
+impl<'ast> Visit<'ast> for FileTypeRegistry {
+    fn visit_item_struct(&mut self, item_struct: &'ast syn::ItemStruct) {
+        self.local_types.insert(item_struct.ident.to_string());
+        visit::visit_item_struct(self, item_struct);
     }
 
-    for impl_item in &item_impl.items {
-        if let syn::ImplItem::Fn(impl_fn) = impl_item {
-            type_to_inherent_methods
-                .entry(type_name.clone())
+    fn visit_item_enum(&mut self, item_enum: &'ast syn::ItemEnum) {
+        self.local_types.insert(item_enum.ident.to_string());
+        visit::visit_item_enum(self, item_enum);
+    }
+
+    fn visit_item_impl(&mut self, item_impl: &'ast syn::ItemImpl) {
+        let Some(self_ident) = extract_type_ident(&item_impl.self_ty) else {
+            visit::visit_item_impl(self, item_impl);
+            return;
+        };
+        let type_name = self_ident.to_string();
+
+        if let Some((trait_path, _)) = &item_impl.trait_ {
+            if let Some(trait_ident) = path_last_ident(trait_path) {
+                self.type_to_traits
+                    .entry(type_name)
+                    .or_default()
+                    .insert(trait_ident.to_string());
+            }
+            return;
+        }
+
+        self.with_type_impl(type_name, |this| {
+            visit::visit_item_impl(this, item_impl);
+        });
+    }
+
+    fn visit_impl_item_fn(&mut self, impl_fn: &'ast syn::ImplItemFn) {
+        if let Some(type_name) = self.type_scope.current_impl_name() {
+            self.type_to_inherent_methods
+                .entry(type_name.to_string())
                 .or_default()
                 .insert(impl_fn.sig.ident.to_string());
         }
+        visit::visit_impl_item_fn(self, impl_fn);
     }
 }
 
