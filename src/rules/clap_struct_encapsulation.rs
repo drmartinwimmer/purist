@@ -38,8 +38,8 @@
 use crate::diagnostics::Span;
 use crate::engine::LintContext;
 use crate::scopes::{
-    ClapScope, TestScope, WithClapScope, WithTestScope, is_command_execution_fn_name,
-    is_command_struct_name, is_flattened_field,
+    ClapScope, TestScope, TypeScope, WithClapScope, WithTestScope, WithTypeScope,
+    is_command_execution_fn_name, is_command_struct_name, is_flattened_field,
 };
 use std::collections::HashSet;
 use syn::spanned::Spanned;
@@ -75,8 +75,9 @@ impl ClapStructEncapsulationRule {
 }
 
 /// Visitor that collects all struct names that define an associated `run` or `execute` method.
-#[derive(Default)]
+#[derive(Default, WithTypeScope)]
 struct RunMethodCollector {
+    type_scope: TypeScope,
     struct_has_run_method: HashSet<String>,
 }
 
@@ -85,16 +86,22 @@ impl<'ast> Visit<'ast> for RunMethodCollector {
         if let syn::Type::Path(type_path) = &*item_impl.self_ty
             && let Some(ident) = type_path.path.get_ident()
         {
-            for impl_item in &item_impl.items {
-                if let syn::ImplItem::Fn(impl_fn) = impl_item {
-                    let method_name = impl_fn.sig.ident.to_string();
-                    if is_command_execution_fn_name(&method_name) {
-                        self.struct_has_run_method.insert(ident.to_string());
-                    }
-                }
+            self.with_type_impl(ident.to_string(), |this| {
+                visit::visit_item_impl(this, item_impl);
+            });
+        } else {
+            visit::visit_item_impl(self, item_impl);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, impl_fn: &'ast syn::ImplItemFn) {
+        if let Some(struct_name) = self.type_scope.current_impl_name() {
+            let method_name = impl_fn.sig.ident.to_string();
+            if is_command_execution_fn_name(&method_name) {
+                self.struct_has_run_method.insert(struct_name.to_string());
             }
         }
-        visit::visit_item_impl(self, item_impl);
+        visit::visit_impl_item_fn(self, impl_fn);
     }
 }
 

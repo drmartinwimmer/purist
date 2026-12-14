@@ -52,7 +52,7 @@
 use super::common::{extract_type_ident, has_cfg_test_attr, has_test_attr};
 use crate::diagnostics::Span;
 use crate::engine::LintContext;
-use crate::scopes::{TestScope, WithTestScope, derives_clap};
+use crate::scopes::{TestScope, TypeScope, WithTestScope, WithTypeScope, derives_clap};
 use std::collections::{HashMap, HashSet};
 use syn::visit::{self, Visit};
 
@@ -72,6 +72,7 @@ impl NoTrivialGettersSettersRule {
 
         let mut visitor = GetterSetterVisitor {
             test_scope: TestScope::new(ctx.is_test_file()),
+            type_scope: TypeScope::new(),
             exempt_structs: HashSet::new(),
             methods_by_struct: HashMap::new(),
         };
@@ -104,9 +105,10 @@ struct FieldAccessors<'a> {
     mut_getter: Option<&'a MethodInfo<'a>>,
 }
 
-#[derive(WithTestScope)]
+#[derive(WithTestScope, WithTypeScope)]
 struct GetterSetterVisitor<'a> {
     test_scope: TestScope,
+    type_scope: TypeScope,
     exempt_structs: HashSet<String>,
     methods_by_struct: HashMap<String, Vec<MethodInfo<'a>>>,
 }
@@ -144,22 +146,25 @@ impl<'ast> Visit<'ast> for GetterSetterVisitor<'ast> {
             && !has_rule_suppression(&item_impl.attrs)
             && let Some(ident) = extract_type_ident(&item_impl.self_ty)
         {
-            let struct_name = ident.to_string();
-            for impl_item in &item_impl.items {
-                if let syn::ImplItem::Fn(f) = impl_item
-                    && !is_exempt_method(f)
-                {
-                    self.methods_by_struct
-                        .entry(struct_name.clone())
-                        .or_default()
-                        .push(MethodInfo {
-                            name: f.sig.ident.to_string(),
-                            span: f.sig.ident.span(),
-                            sig: &f.sig,
-                            block: &f.block,
-                        });
-                }
-            }
+            self.with_type_impl(ident.to_string(), |this| {
+                visit::visit_item_impl(this, item_impl);
+            });
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, impl_fn: &'ast syn::ImplItemFn) {
+        if let Some(struct_name) = self.type_scope.current_impl_name()
+            && !is_exempt_method(impl_fn)
+        {
+            self.methods_by_struct
+                .entry(struct_name.to_string())
+                .or_default()
+                .push(MethodInfo {
+                    name: impl_fn.sig.ident.to_string(),
+                    span: impl_fn.sig.ident.span(),
+                    sig: &impl_fn.sig,
+                    block: &impl_fn.block,
+                });
         }
     }
 }

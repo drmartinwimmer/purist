@@ -47,8 +47,10 @@
 use super::common::extract_type_ident;
 use crate::diagnostics::Span;
 use crate::engine::LintContext;
+use crate::scopes::{TypeScope, WithTypeScope};
 use std::collections::{HashMap, HashSet};
 use syn::Fields;
+use syn::visit::{self, Visit};
 
 /// Rule detecting stateless empty braced/tuple structs used solely as static namespaces.
 pub(crate) struct FreeFunctionsRule;
@@ -69,12 +71,16 @@ impl FreeFunctionsRule {
         let impl_analysis = analyze_struct_implementations(file, &empty_structs);
 
         // 3. Generate findings for structs that have static functions but no instance methods or traits
-        build_free_function_diagnostics(ctx, empty_structs, impl_analysis)
+        let empty_structs_owned = empty_structs.clone();
+        build_free_function_diagnostics(ctx, empty_structs_owned, impl_analysis)
     }
 }
 
 /// Stores implementation metrics for empty structs.
-struct StructImplAnalysis {
+#[derive(WithTypeScope)]
+struct StructImplAnalysis<'a> {
+    empty_structs: &'a HashMap<String, proc_macro2::Span>,
+    type_scope: TypeScope,
     implemented_traits: HashSet<String>,
     structs_with_instance_methods: HashSet<String>,
     structs_with_static_functions: HashMap<String, usize>,
@@ -100,52 +106,54 @@ fn collect_empty_structs(file: &syn::File) -> HashMap<String, proc_macro2::Span>
 }
 
 /// Analyzes impl blocks for empty structs, recording instance methods, static methods, and trait implementations.
-fn analyze_struct_implementations(
+fn analyze_struct_implementations<'a>(
     file: &syn::File,
-    empty_structs: &HashMap<String, proc_macro2::Span>,
-) -> StructImplAnalysis {
-    let mut implemented_traits = HashSet::new();
-    let mut structs_with_instance_methods = HashSet::new();
-    let mut structs_with_static_functions = HashMap::new();
+    empty_structs: &'a HashMap<String, proc_macro2::Span>,
+) -> StructImplAnalysis<'a> {
+    let mut analysis = StructImplAnalysis {
+        empty_structs,
+        type_scope: TypeScope::new(),
+        implemented_traits: HashSet::new(),
+        structs_with_instance_methods: HashSet::new(),
+        structs_with_static_functions: HashMap::new(),
+    };
+    analysis.visit_file(file);
+    analysis
+}
 
-    for item in &file.items {
-        let syn::Item::Impl(item_impl) = item else {
-            continue;
-        };
-
+impl<'ast> Visit<'ast> for StructImplAnalysis<'_> {
+    fn visit_item_impl(&mut self, item_impl: &'ast syn::ItemImpl) {
         let Some(ident) = extract_type_ident(&item_impl.self_ty) else {
-            continue;
+            visit::visit_item_impl(self, item_impl);
+            return;
         };
         let struct_name = ident.to_string();
-
-        if !empty_structs.contains_key(&struct_name) {
-            continue;
+        if !self.empty_structs.contains_key(&struct_name) {
+            visit::visit_item_impl(self, item_impl);
+            return;
         }
-
         if item_impl.trait_.is_some() {
-            implemented_traits.insert(struct_name);
-            continue;
+            self.implemented_traits.insert(struct_name);
+            return;
         }
+        self.with_type_impl(struct_name, |this| {
+            visit::visit_item_impl(this, item_impl);
+        });
+    }
 
-        for impl_item in &item_impl.items {
-            let syn::ImplItem::Fn(fn_item) = impl_item else {
-                continue;
-            };
-
+    fn visit_impl_item_fn(&mut self, fn_item: &'ast syn::ImplItemFn) {
+        if let Some(struct_name) = self.type_scope.current_impl_name() {
             if fn_item.sig.receiver().is_some() {
-                structs_with_instance_methods.insert(struct_name.clone());
+                self.structs_with_instance_methods
+                    .insert(struct_name.to_string());
             } else {
-                *structs_with_static_functions
-                    .entry(struct_name.clone())
+                *self
+                    .structs_with_static_functions
+                    .entry(struct_name.to_string())
                     .or_insert(0) += 1;
             }
         }
-    }
-
-    StructImplAnalysis {
-        implemented_traits,
-        structs_with_instance_methods,
-        structs_with_static_functions,
+        visit::visit_impl_item_fn(self, fn_item);
     }
 }
 
@@ -153,7 +161,7 @@ fn analyze_struct_implementations(
 fn build_free_function_diagnostics(
     ctx: &LintContext<'_>,
     empty_structs: HashMap<String, proc_macro2::Span>,
-    analysis: StructImplAnalysis,
+    analysis: StructImplAnalysis<'_>,
 ) -> Vec<FreeFunctionsDiagnostic> {
     let mut diagnostics = Vec::new();
 
