@@ -51,13 +51,15 @@
 //! }
 //! ```
 
+mod collectors;
+
+use self::collectors::{ConfigLoaderCollector, NestedConfigSectionCollector};
 use super::common::{
-    TestScope, WithTestScope, derives_any, extract_type_ident, has_suppression_attribute,
+    TestScope, WithTestScope, derives_any, has_suppression_attribute, path_ends_with_ident,
 };
-use crate::checkers::check_call_matches_path;
 use crate::diagnostics::Span;
 use crate::engine::LintContext;
-use crate::scopes::{TypeScope, WithTypeScope, derives_clap};
+use crate::scopes::derives_clap;
 use std::collections::HashSet;
 use std::path::Path;
 use syn::visit::{self, Visit};
@@ -78,6 +80,8 @@ impl ConfigStructNamingRule {
         let in_config_file = is_config_module_path(ctx.file_path());
         let in_tool_file = is_tool_module_path(ctx.file_path());
         let loader_structs = ConfigLoaderCollector::collect_for_file(file, in_tool_file);
+        let nested_config_structs =
+            NestedConfigSectionCollector::collect_for_file(file, in_config_file, &loader_structs);
 
         let mut visitor = ConfigStructNamingVisitor {
             ctx,
@@ -86,6 +90,7 @@ impl ConfigStructNamingRule {
             in_config_file,
             config_mod_depth: 0,
             loader_structs,
+            nested_config_structs,
         };
 
         visitor.visit_file(file);
@@ -188,91 +193,44 @@ fn is_tool_module_path(path: &Path) -> bool {
         || stem.ends_with("_tools")
 }
 
-/// First-pass collector identifying passive configuration structs whose `impl` blocks define
-/// configuration loader methods (e.g. `from_env`, `load_config`) or read environment variables
-/// via `std::env::var`, while excluding active behavioral/service structs.
-#[derive(Default, WithTypeScope)]
-struct ConfigLoaderCollector {
-    type_scope: TypeScope,
-    loader_structs: HashSet<String>,
-    behavioral_structs: HashSet<String>,
+fn has_non_empty_named_fields(item_struct: &syn::ItemStruct) -> bool {
+    matches!(&item_struct.fields, syn::Fields::Named(f) if !f.named.is_empty())
 }
 
-impl ConfigLoaderCollector {
-    /// Collects struct names that act as configuration loaders in non-tool files.
-    fn collect_for_file(file: &syn::File, in_tool_file: bool) -> HashSet<String> {
-        if in_tool_file {
-            return HashSet::new();
-        }
-        let mut collector = Self::default();
-        collector.visit_file(file);
-        collector
-            .loader_structs
-            .into_iter()
-            .filter(|name| !collector.behavioral_structs.contains(name))
-            .collect()
-    }
-}
-
-impl<'ast> Visit<'ast> for ConfigLoaderCollector {
-    fn visit_item_impl(&mut self, item_impl: &'ast syn::ItemImpl) {
-        if item_impl.trait_.is_none()
-            && let Some(ident) = extract_type_ident(&item_impl.self_ty)
-        {
-            self.with_type_impl(ident.to_string(), |this| {
-                visit::visit_item_impl(this, item_impl);
-            });
-        } else {
-            visit::visit_item_impl(self, item_impl);
-        }
-    }
-
-    fn visit_impl_item_fn(&mut self, impl_fn: &'ast syn::ImplItemFn) {
-        if let Some(struct_name) = self.type_scope.current_impl_name() {
-            let fn_name = impl_fn.sig.ident.to_string();
-            if is_config_loader_fn_name(&fn_name) {
-                self.loader_structs.insert(struct_name.to_string());
-            } else if impl_fn.sig.receiver().is_some() && !is_config_like_struct_name(struct_name) {
-                self.behavioral_structs.insert(struct_name.to_string());
-            }
-        }
-        visit::visit_impl_item_fn(self, impl_fn);
-    }
-
-    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let Some(struct_name) = self.type_scope.current_impl_name() {
-            const ENV_TARGETS: &[&[&str]] = &[&["env", "var"], &["env", "var_os"]];
-            if check_call_matches_path(call, ENV_TARGETS) {
-                self.loader_structs.insert(struct_name.to_string());
-            }
-        }
-        visit::visit_expr_call(self, call);
-    }
-}
-
-/// Returns true if an associated function name indicates a configuration loader entrypoint.
-fn is_config_loader_fn_name(name: &str) -> bool {
+fn is_config_mod_name(raw_name: &str) -> bool {
+    let mod_name = raw_name.to_ascii_lowercase();
     matches!(
-        name,
-        "from_env"
-            | "load_config"
-            | "from_config_file"
-            | "from_manifest"
-            | "from_manifest_content"
-            | "from_manifest_file"
-            | "from_metadata"
-            | "from_metadata_file"
-    )
+        mod_name.as_str(),
+        "config"
+            | "configs"
+            | "configuration"
+            | "settings"
+            | "manifest"
+            | "manifests"
+            | "metadata"
+            | "secret"
+            | "secrets"
+    ) || mod_name.ends_with("_config")
+        || mod_name.ends_with("_settings")
+        || mod_name.ends_with("_manifest")
+        || mod_name.ends_with("_metadata")
+        || mod_name.ends_with("_secret")
+        || mod_name.ends_with("_secrets")
 }
 
-/// Returns true if a struct name uses a configuration, settings, manifest, metadata, or options/parameters suffix.
-fn is_config_like_struct_name(name: &str) -> bool {
-    is_explicit_config_synonym_name(name)
-        || matches!(name, "Options" | "Parameters" | "Params")
-        || name.ends_with("Options")
-        || name.ends_with("Parameters")
-        || name.ends_with("Params")
-        || name.ends_with("Env")
+fn is_root_config_struct(
+    item_struct: &syn::ItemStruct,
+    struct_name: &str,
+    in_config_context: bool,
+    loader_structs: &HashSet<String>,
+) -> bool {
+    let has_config_attrs = has_configuration_attribute(&item_struct.attrs);
+    let has_config_loader = loader_structs.contains(struct_name);
+    let is_explicit_config_synonym = is_explicit_config_synonym_name(struct_name)
+        && (in_config_context
+            || derives_any(&item_struct.attrs, &["Deserialize", "Serialize", "Default"]));
+
+    in_config_context || has_config_attrs || has_config_loader || is_explicit_config_synonym
 }
 
 /// Visitor that inspects struct definitions and enforces `<Subject>Config`, `<Subject>Manifest`,
@@ -285,28 +243,12 @@ struct ConfigStructNamingVisitor<'a> {
     in_config_file: bool,
     config_mod_depth: usize,
     loader_structs: HashSet<String>,
+    nested_config_structs: HashSet<String>,
 }
 
 impl<'ast> Visit<'ast> for ConfigStructNamingVisitor<'_> {
     fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
-        let mod_name = item_mod.ident.to_string().to_ascii_lowercase();
-        let is_config_mod = matches!(
-            mod_name.as_str(),
-            "config"
-                | "configs"
-                | "configuration"
-                | "settings"
-                | "manifest"
-                | "manifests"
-                | "metadata"
-                | "secret"
-                | "secrets"
-        ) || mod_name.ends_with("_config")
-            || mod_name.ends_with("_settings")
-            || mod_name.ends_with("_manifest")
-            || mod_name.ends_with("_metadata")
-            || mod_name.ends_with("_secret")
-            || mod_name.ends_with("_secrets");
+        let is_config_mod = is_config_mod_name(&item_mod.ident.to_string());
 
         if is_config_mod {
             self.config_mod_depth += 1;
@@ -334,13 +276,7 @@ impl<'ast> Visit<'ast> for ConfigStructNamingVisitor<'_> {
 
 impl ConfigStructNamingVisitor<'_> {
     fn check_struct_config_naming(&mut self, item_struct: &syn::ItemStruct) {
-        if derives_clap(&item_struct.attrs) {
-            return;
-        }
-
-        let has_named_fields =
-            matches!(&item_struct.fields, syn::Fields::Named(f) if !f.named.is_empty());
-        if !has_named_fields {
+        if derives_clap(&item_struct.attrs) || !has_non_empty_named_fields(item_struct) {
             return;
         }
 
@@ -350,16 +286,12 @@ impl ConfigStructNamingVisitor<'_> {
         }
 
         let in_config_context = self.in_config_file || self.config_mod_depth > 0;
-        let has_config_attrs = has_configuration_attribute(&item_struct.attrs);
-        let has_config_loader = self.loader_structs.contains(&struct_name);
-        let is_explicit_config_synonym = is_explicit_config_synonym_name(&struct_name)
-            && (in_config_context
-                || derives_any(&item_struct.attrs, &["Deserialize", "Serialize", "Default"]));
-
-        let represents_config = in_config_context
-            || has_config_attrs
-            || has_config_loader
-            || is_explicit_config_synonym;
+        let represents_config = is_root_config_struct(
+            item_struct,
+            &struct_name,
+            in_config_context,
+            &self.loader_structs,
+        ) || self.nested_config_structs.contains(&struct_name);
 
         if !represents_config || is_valid_config_struct_name(&struct_name) {
             return;
@@ -387,13 +319,15 @@ fn is_valid_config_struct_name(name: &str) -> bool {
         })
 }
 
-/// Checks whether a struct has explicit configuration framework attributes (`#[config(...)]`, `#[envconfig(...)]`, `#[confique(...)]`).
+/// Checks whether a struct has explicit configuration framework attributes (`#[config(...)]`, `#[envconfig(...)]`, `#[confique(...)]`, `#[config_file(...)]`, `#[config_section(...)]`, or `#[derive(ConfigFile)]`).
 fn has_configuration_attribute(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        attr.path().is_ident("config")
-            || attr.path().is_ident("envconfig")
-            || attr.path().is_ident("confique")
-    }) || derives_any(attrs, &["Envconfig", "Confique", "Config"])
+        path_ends_with_ident(attr.path(), "config")
+            || path_ends_with_ident(attr.path(), "envconfig")
+            || path_ends_with_ident(attr.path(), "confique")
+            || path_ends_with_ident(attr.path(), "config_file")
+            || path_ends_with_ident(attr.path(), "config_section")
+    }) || derives_any(attrs, &["Envconfig", "Confique", "Config", "ConfigFile"])
 }
 
 /// Returns true if the struct name uses an unambiguous configuration-synonym suffix (`*Settings`, `*Configuration`, `Configuration`, `Settings`, or bare `Config`, `Manifest`, `Metadata`, `Secrets`).
@@ -482,453 +416,4 @@ pub struct ConfigStructNamingDiagnostic {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use googletest::prelude::*;
-    use miette::Diagnostic;
-    use std::path::Path;
-
-    #[googletest::test]
-    fn subject_config_structs_in_config_module_are_permitted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[derive(serde::Deserialize)]
-pub struct UserConfig {
-    pub username: String,
-}
-
-#[derive(serde::Deserialize)]
-pub struct ProjectConfig {
-    pub root: String,
-}
-
-#[derive(serde::Deserialize)]
-pub struct DatabaseConfig {
-    pub url: String,
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/config.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn settings_options_and_parameters_in_config_module_are_flagged()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[derive(serde::Deserialize)]
-pub struct DatabaseSettings {
-    pub url: String,
-}
-
-#[derive(serde::Deserialize)]
-pub struct ServerOptions {
-    pub port: u16,
-}
-
-#[derive(serde::Deserialize)]
-pub struct RetryParameters {
-    pub max_attempts: u32,
-}
-
-#[derive(serde::Deserialize)]
-pub struct Profile {
-    pub name: String,
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/config.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(4));
-        let d0 = diags.first().ok_or("expected d0")?;
-        let d1 = diags.get(1).ok_or("expected d1")?;
-        let d2 = diags.get(2).ok_or("expected d2")?;
-        let d3 = diags.get(3).ok_or("expected d3")?;
-        assert_that!(
-            d0.code().map(|c| c.to_string()).unwrap_or_default(),
-            eq("purist::config_struct_naming")
-        );
-        assert_that!(
-            d0.to_string(),
-            contains_substring("Rename it to 'DatabaseConfig'")
-        );
-        assert_that!(
-            d1.to_string(),
-            contains_substring("Rename it to 'ServerConfig'")
-        );
-        assert_that!(
-            d2.to_string(),
-            contains_substring("Rename it to 'RetryConfig'")
-        );
-        assert_that!(
-            d3.to_string(),
-            contains_substring("Rename it to 'ProfileConfig'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn bare_config_and_configuration_names_are_flagged() -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[derive(serde::Deserialize)]
-pub struct Config {
-    pub debug: bool,
-}
-
-#[derive(serde::Deserialize)]
-pub struct Configuration {
-    pub timeout: u64,
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/settings.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(2));
-        let d0 = diags.first().ok_or("expected d0")?;
-        let d1 = diags.get(1).ok_or("expected d1")?;
-        assert_that!(
-            d0.to_string(),
-            contains_substring("Rename it to 'AppConfig'")
-        );
-        assert_that!(
-            d1.to_string(),
-            contains_substring("Rename it to 'AppConfig'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn non_config_serde_models_outside_config_context_are_permitted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct UserSession {
-    pub token: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct CacheEntry {
-    pub key: String,
-    pub ttl: u64,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct ApiResponse {
-    pub status: u16,
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/models/session.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn struct_with_env_loader_or_config_attr_outside_config_file_is_flagged()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-pub struct RuntimeParameters {
-    pub endpoint: String,
-}
-
-impl RuntimeParameters {
-    pub fn from_env() -> Self {
-        let endpoint = std::env::var("ENDPOINT").unwrap_or_default();
-        Self { endpoint }
-    }
-}
-
-#[config(prefix = "APP")]
-pub struct AppOptions {
-    pub workers: usize,
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/runtime.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(2));
-        let d0 = diags.first().ok_or("expected d0")?;
-        let d1 = diags.get(1).ok_or("expected d1")?;
-        assert_that!(
-            d0.to_string(),
-            contains_substring("Rename it to 'RuntimeConfig'")
-        );
-        assert_that!(
-            d1.to_string(),
-            contains_substring("Rename it to 'AppConfig'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn suppressed_config_struct_is_permitted() -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[expect(purist::config_struct_naming, reason = "External schema compatibility")]
-#[derive(serde::Deserialize)]
-pub struct LegacySettings {
-    pub enabled: bool,
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/config.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn tool_session_struct_reading_env_or_defining_from_env_is_permitted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-pub struct Herdr {
-    session: String,
-    tab_id: Option<String>,
-}
-
-impl Herdr {
-    pub fn from_env() -> Self {
-        let session = std::env::var("HERDR_SESSION").unwrap_or_default();
-        let tab_id = std::env::var("HERDR_TAB_ID").ok();
-        Self { session, tab_id }
-    }
-
-    pub fn from_config(session: String) -> Self {
-        Self { session, tab_id: None }
-    }
-
-    pub fn is_inside_herdr() -> bool {
-        std::env::var("HERDR_AGENT").is_ok()
-    }
-
-    pub fn create_tab(&self, name: &str) -> Result<(), String> {
-        let _ = (&self.session, &self.tab_id, name);
-        Ok(())
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/tools/herdr.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn behavioral_service_struct_with_from_env_outside_config_is_permitted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-pub struct SessionClient {
-    endpoint: String,
-}
-
-impl SessionClient {
-    pub fn from_env() -> Self {
-        let endpoint = std::env::var("SESSION_ENDPOINT").unwrap_or_default();
-        Self { endpoint }
-    }
-
-    pub fn execute(&self, command: &str) -> String {
-        format!("{}:{}", self.endpoint, command)
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/session.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.is_empty(), is_true());
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn subject_manifest_and_metadata_structs_in_config_modules_are_permitted()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[derive(serde::Deserialize)]
-pub struct PackageManifest {
-    pub name: String,
-}
-
-#[derive(serde::Deserialize)]
-pub struct WorkspaceMetadata {
-    pub members: Vec<String>,
-}
-"#;
-        for path in [
-            Path::new("src/config.rs"),
-            Path::new("src/manifest.rs"),
-            Path::new("src/metadata.rs"),
-        ] {
-            let ctx = LintContext::new(path, source);
-            let ast = syn::parse_file(source)?;
-            let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-            assert_that!(diags.is_empty(), is_true());
-        }
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn bare_manifest_and_metadata_or_unprefixed_structs_in_manifest_and_metadata_modules_are_flagged()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let manifest_source = r#"
-#[derive(serde::Deserialize)]
-pub struct Manifest {
-    pub name: String,
-}
-
-#[derive(serde::Deserialize)]
-pub struct Dependencies {
-    pub items: Vec<String>,
-}
-"#;
-        let manifest_ctx = LintContext::new(Path::new("src/manifest.rs"), manifest_source);
-        let manifest_ast = syn::parse_file(manifest_source)?;
-        let manifest_diags = ConfigStructNamingRule.check_file(&manifest_ctx, &manifest_ast);
-
-        assert_that!(manifest_diags.len(), eq(2));
-        let m0 = manifest_diags.first().ok_or("expected m0")?;
-        let m1 = manifest_diags.get(1).ok_or("expected m1")?;
-        assert_that!(
-            m0.to_string(),
-            contains_substring("Rename it to 'AppManifest'")
-        );
-        assert_that!(
-            m1.to_string(),
-            contains_substring("Rename it to 'DependenciesConfig'")
-        );
-
-        let metadata_source = r#"
-#[derive(serde::Deserialize)]
-pub struct Metadata {
-    pub version: String,
-}
-"#;
-        let metadata_ctx = LintContext::new(Path::new("src/metadata.rs"), metadata_source);
-        let metadata_ast = syn::parse_file(metadata_source)?;
-        let metadata_diags = ConfigStructNamingRule.check_file(&metadata_ctx, &metadata_ast);
-
-        assert_that!(metadata_diags.len(), eq(1));
-        let md0 = metadata_diags.first().ok_or("expected md0")?;
-        assert_that!(
-            md0.to_string(),
-            contains_substring("Rename it to 'AppMetadata'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn permit_subject_secrets_structs_in_config_and_secrets_modules()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[derive(serde::Deserialize)]
-pub struct MarketfeedSecrets {
-    pub api_key: Option<String>,
-}
-
-impl MarketfeedSecrets {
-    pub fn from_env() -> Self {
-        let api_key = std::env::var("API_KEY").ok();
-        Self { api_key }
-    }
-}
-"#;
-        for path in [
-            Path::new("src/config.rs"),
-            Path::new("src/secrets.rs"),
-            Path::new("src/app_secrets.rs"),
-            Path::new("src/secret/mod.rs"),
-        ] {
-            let ctx = LintContext::new(path, source);
-            let ast = syn::parse_file(source)?;
-            let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-            assert_that!(diags.is_empty(), is_true());
-        }
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn flag_bare_secrets_and_non_compliant_structs_in_secrets_module()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[derive(serde::Deserialize)]
-pub struct Secrets {
-    pub api_key: String,
-}
-
-#[derive(serde::Deserialize)]
-pub struct ApiCredentials {
-    pub token: String,
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/secrets.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(2));
-        let d0 = diags.first().ok_or("expected d0")?;
-        let d1 = diags.get(1).ok_or("expected d1")?;
-        assert_that!(
-            d0.to_string(),
-            contains_substring("Rename it to 'AppSecrets'")
-        );
-        assert_that!(
-            d1.to_string(),
-            contains_substring("Rename it to 'ApiCredentialsConfig'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn flag_bare_secrets_struct_outside_secrets_module() -> Result<(), Box<dyn std::error::Error>> {
-        let source = r#"
-#[derive(serde::Deserialize)]
-pub struct Secrets {
-    pub api_key: String,
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/auth.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        let d0 = diags.first().ok_or("expected d0")?;
-        assert_that!(
-            d0.to_string(),
-            contains_substring("Rename it to 'AppSecrets'")
-        );
-        Ok(())
-    }
-
-    #[googletest::test]
-    fn flag_non_compliant_struct_in_inline_secrets_module() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let source = r#"
-mod secrets {
-    pub struct Credentials {
-        pub token: String,
-    }
-}
-"#;
-        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
-        let ast = syn::parse_file(source)?;
-        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
-
-        assert_that!(diags.len(), eq(1));
-        let d0 = diags.first().ok_or("expected d0")?;
-        assert_that!(
-            d0.to_string(),
-            contains_substring("Rename it to 'CredentialsConfig'")
-        );
-        Ok(())
-    }
-}
+mod tests;
