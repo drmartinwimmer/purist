@@ -1,19 +1,19 @@
 //! Rule: `purist::config_struct_naming`
 //!
 //! # What This Rule Does
-//! Enforces that structs representing application or module configuration, manifests, or metadata
-//! follow the `<Subject>Config`, `<Subject>Manifest`, or `<Subject>Metadata` naming convention
-//! (e.g. `UserConfig`, `ProjectConfig`, `CargoManifest`, `PackageMetadata`),
+//! Enforces that structs representing application or module configuration, manifests, metadata, or secrets
+//! follow the `<Subject>Config`, `<Subject>Manifest`, `<Subject>Metadata`, or `<Subject>Secrets` naming convention
+//! (e.g. `UserConfig`, `ProjectConfig`, `CargoManifest`, `PackageMetadata`, `MarketfeedSecrets`),
 //! while ensuring non-configuration structs that derive `serde::Serialize` or `serde::Deserialize`
 //! (such as runtime state containers, cache entries, session tokens, or API payloads) are not flagged.
 //!
 //! # Why This Rule Exists
 //! Configuration models are foundational boundary types across a workspace. Naming them
 //! inconsistently (`*Settings`, `*Options`, `*Parameters`, `Configuration`, `Profile`, or bare
-//! `Config`, `Manifest`, `Metadata`) obscures which types represent configuration and degrades discoverability.
+//! `Config`, `Manifest`, `Metadata`, `Secrets`) obscures which types represent configuration and degrades discoverability.
 //! At the same time, because `Serialize` and `Deserialize` are derived ubiquitously on DTOs,
 //! persistence records, and protocol messages, this rule scopes enforcement to configuration
-//! modules (`config.rs`, `settings.rs`, `manifest.rs`, `metadata.rs`, `*config*`, `*manifest*`, `*metadata*`),
+//! modules (`config.rs`, `settings.rs`, `manifest.rs`, `metadata.rs`, `secrets.rs`, `*config*`, `*manifest*`, `*metadata*`, `*secret*`),
 //! configuration attributes/loaders, and explicit configuration-synonym suffixes (`*Settings`, `*Configuration`).
 //!
 //! # Non-Compliant Example
@@ -93,7 +93,7 @@ impl ConfigStructNamingRule {
     }
 }
 
-/// Returns true if the file path corresponds to a dedicated configuration, settings, manifest, or metadata module,
+/// Returns true if the file path corresponds to a dedicated configuration, settings, manifest, metadata, or secrets module,
 /// excluding linter rule implementation files under `rules/`.
 fn is_config_module_path(path: &Path) -> bool {
     let components: Vec<String> = path
@@ -115,6 +115,8 @@ fn is_config_module_path(path: &Path) -> bool {
                 | "manifest"
                 | "manifests"
                 | "metadata"
+                | "secret"
+                | "secrets"
         )
     }) {
         return true;
@@ -129,7 +131,15 @@ fn is_config_module_path(path: &Path) -> bool {
 
     matches!(
         stem.as_str(),
-        "config" | "configs" | "configuration" | "settings" | "manifest" | "manifests" | "metadata"
+        "config"
+            | "configs"
+            | "configuration"
+            | "settings"
+            | "manifest"
+            | "manifests"
+            | "metadata"
+            | "secret"
+            | "secrets"
     ) || stem.starts_with("config_")
         || stem.ends_with("_config")
         || stem.ends_with("_configs")
@@ -140,6 +150,10 @@ fn is_config_module_path(path: &Path) -> bool {
         || stem.ends_with("_manifests")
         || stem.starts_with("metadata_")
         || stem.ends_with("_metadata")
+        || stem.starts_with("secret_")
+        || stem.ends_with("_secret")
+        || stem.starts_with("secrets_")
+        || stem.ends_with("_secrets")
 }
 
 /// Returns true if the file path corresponds to a dedicated tool or command-adapter module,
@@ -285,10 +299,14 @@ impl<'ast> Visit<'ast> for ConfigStructNamingVisitor<'_> {
                 | "manifest"
                 | "manifests"
                 | "metadata"
+                | "secret"
+                | "secrets"
         ) || mod_name.ends_with("_config")
             || mod_name.ends_with("_settings")
             || mod_name.ends_with("_manifest")
-            || mod_name.ends_with("_metadata");
+            || mod_name.ends_with("_metadata")
+            || mod_name.ends_with("_secret")
+            || mod_name.ends_with("_secrets");
 
         if is_config_mod {
             self.config_mod_depth += 1;
@@ -358,13 +376,15 @@ impl ConfigStructNamingVisitor<'_> {
     }
 }
 
-/// Checks whether a struct name satisfies `<Subject>Config`, `<Subject>Manifest`, or `<Subject>Metadata`
-/// (with a non-empty `<Subject>` prefix).
+/// Checks whether a struct name satisfies `<Subject>Config`, `<Subject>Manifest`, `<Subject>Metadata`,
+/// or `<Subject>Secrets` (with a non-empty `<Subject>` prefix).
 fn is_valid_config_struct_name(name: &str) -> bool {
-    ["Config", "Manifest", "Metadata"].iter().any(|suffix| {
-        name.strip_suffix(suffix)
-            .is_some_and(|prefix| !prefix.is_empty())
-    })
+    ["Config", "Manifest", "Metadata", "Secrets"]
+        .iter()
+        .any(|suffix| {
+            name.strip_suffix(suffix)
+                .is_some_and(|prefix| !prefix.is_empty())
+        })
 }
 
 /// Checks whether a struct has explicit configuration framework attributes (`#[config(...)]`, `#[envconfig(...)]`, `#[confique(...)]`).
@@ -376,11 +396,11 @@ fn has_configuration_attribute(attrs: &[syn::Attribute]) -> bool {
     }) || derives_any(attrs, &["Envconfig", "Confique", "Config"])
 }
 
-/// Returns true if the struct name uses an unambiguous configuration-synonym suffix (`*Settings`, `*Configuration`, `Configuration`, `Settings`, or bare `Config`, `Manifest`, `Metadata`).
+/// Returns true if the struct name uses an unambiguous configuration-synonym suffix (`*Settings`, `*Configuration`, `Configuration`, `Settings`, or bare `Config`, `Manifest`, `Metadata`, `Secrets`).
 fn is_explicit_config_synonym_name(name: &str) -> bool {
     matches!(
         name,
-        "Configuration" | "Settings" | "Config" | "Manifest" | "Metadata"
+        "Configuration" | "Settings" | "Config" | "Manifest" | "Metadata" | "Secrets"
     ) || name.ends_with("Settings")
         || name.ends_with("Configuration")
         || name.ends_with("ConfigOptions")
@@ -407,7 +427,7 @@ fn is_exempt_infrastructure_struct(name: &str) -> bool {
     EXEMPT_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
-/// Produces a suggested `<Subject>Config`, `<Subject>Manifest`, or `<Subject>Metadata` replacement identifier for a non-compliant config struct name.
+/// Produces a suggested `<Subject>Config`, `<Subject>Manifest`, `<Subject>Metadata`, or `<Subject>Secrets` replacement identifier for a non-compliant config struct name.
 fn suggest_config_struct_name(name: &str) -> String {
     for suffix in &[
         "Configuration",
@@ -434,6 +454,10 @@ fn suggest_config_struct_name(name: &str) -> String {
         return "AppMetadata".to_string();
     }
 
+    if name == "Secrets" {
+        return "AppSecrets".to_string();
+    }
+
     if matches!(
         name,
         "Config" | "Configuration" | "Settings" | "Options" | "Parameters" | "Params"
@@ -448,7 +472,7 @@ fn suggest_config_struct_name(name: &str) -> String {
 #[purist_derive::rule_diagnostic]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, miette::Diagnostic)]
 #[error(
-    "Configuration struct '{struct_name}' does not follow the '<Subject>Config', '<Subject>Manifest', or '<Subject>Metadata' naming convention. Rename it to '{suggested_name}'."
+    "Configuration struct '{struct_name}' does not follow the '<Subject>Config', '<Subject>Manifest', '<Subject>Metadata', or '<Subject>Secrets' naming convention. Rename it to '{suggested_name}'."
 )]
 #[diagnostic(help("Rename configuration struct '{struct_name}' to '{suggested_name}'."))]
 pub struct ConfigStructNamingDiagnostic {
@@ -798,6 +822,112 @@ pub struct Metadata {
         assert_that!(
             md0.to_string(),
             contains_substring("Rename it to 'AppMetadata'")
+        );
+        Ok(())
+    }
+
+    #[googletest::test]
+    fn permit_subject_secrets_structs_in_config_and_secrets_modules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = r#"
+#[derive(serde::Deserialize)]
+pub struct MarketfeedSecrets {
+    pub api_key: Option<String>,
+}
+
+impl MarketfeedSecrets {
+    pub fn from_env() -> Self {
+        let api_key = std::env::var("API_KEY").ok();
+        Self { api_key }
+    }
+}
+"#;
+        for path in [
+            Path::new("src/config.rs"),
+            Path::new("src/secrets.rs"),
+            Path::new("src/app_secrets.rs"),
+            Path::new("src/secret/mod.rs"),
+        ] {
+            let ctx = LintContext::new(path, source);
+            let ast = syn::parse_file(source)?;
+            let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
+            assert_that!(diags.is_empty(), is_true());
+        }
+        Ok(())
+    }
+
+    #[googletest::test]
+    fn flag_bare_secrets_and_non_compliant_structs_in_secrets_module()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = r#"
+#[derive(serde::Deserialize)]
+pub struct Secrets {
+    pub api_key: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ApiCredentials {
+    pub token: String,
+}
+"#;
+        let ctx = LintContext::new(Path::new("src/secrets.rs"), source);
+        let ast = syn::parse_file(source)?;
+        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
+
+        assert_that!(diags.len(), eq(2));
+        let d0 = diags.first().ok_or("expected d0")?;
+        let d1 = diags.get(1).ok_or("expected d1")?;
+        assert_that!(
+            d0.to_string(),
+            contains_substring("Rename it to 'AppSecrets'")
+        );
+        assert_that!(
+            d1.to_string(),
+            contains_substring("Rename it to 'ApiCredentialsConfig'")
+        );
+        Ok(())
+    }
+
+    #[googletest::test]
+    fn flag_bare_secrets_struct_outside_secrets_module() -> Result<(), Box<dyn std::error::Error>> {
+        let source = r#"
+#[derive(serde::Deserialize)]
+pub struct Secrets {
+    pub api_key: String,
+}
+"#;
+        let ctx = LintContext::new(Path::new("src/auth.rs"), source);
+        let ast = syn::parse_file(source)?;
+        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
+
+        assert_that!(diags.len(), eq(1));
+        let d0 = diags.first().ok_or("expected d0")?;
+        assert_that!(
+            d0.to_string(),
+            contains_substring("Rename it to 'AppSecrets'")
+        );
+        Ok(())
+    }
+
+    #[googletest::test]
+    fn flag_non_compliant_struct_in_inline_secrets_module() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let source = r#"
+mod secrets {
+    pub struct Credentials {
+        pub token: String,
+    }
+}
+"#;
+        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
+        let ast = syn::parse_file(source)?;
+        let diags = ConfigStructNamingRule.check_file(&ctx, &ast);
+
+        assert_that!(diags.len(), eq(1));
+        let d0 = diags.first().ok_or("expected d0")?;
+        assert_that!(
+            d0.to_string(),
+            contains_substring("Rename it to 'CredentialsConfig'")
         );
         Ok(())
     }

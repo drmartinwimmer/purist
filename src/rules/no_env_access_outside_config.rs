@@ -2,9 +2,9 @@
 //!
 //! # What This Rule Does
 //! Flags direct invocations of `std::env::var`, `var_os`, `set_var`, or `remove_var` outside of
-//! dedicated configuration, CLI, settings, manifest, metadata, or tool modules (such as files named
-//! `config.rs`, `cli.rs`, `settings.rs`, `manifest.rs`, `metadata.rs`, `tool.rs`, or modules located in
-//! paths matching `*config*`, `*cli*`, `*settings*`, `*manifest*`, `*metadata*`, `*env*`, or `*tool*`).
+//! dedicated configuration, CLI, settings, manifest, metadata, secrets, or tool modules (such as files named
+//! `config.rs`, `cli.rs`, `settings.rs`, `manifest.rs`, `metadata.rs`, `secrets.rs`, `tool.rs`, or modules located in
+//! paths matching `*config*`, `*cli*`, `*settings*`, `*manifest*`, `*metadata*`, `*secret*`, `*env*`, or `*tool*`).
 //!
 //! # Why This Rule Exists
 //! Reading or writing process environment variables throughout business logic creates hidden,
@@ -47,10 +47,11 @@ use super::common::{TestScope, WithTestScope};
 use crate::checkers::check_call_matches_path;
 use crate::diagnostics::Span;
 use crate::engine::LintContext;
+use crate::scopes::{SuppressionScope, WithSuppressionScope};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
-/// Rule flagging raw `std::env::var` / `set_var` calls outside dedicated config, CLI, or tool modules.
+/// Rule flagging raw `std::env::var` / `set_var` calls outside dedicated config, CLI, secrets, or tool modules.
 pub(crate) struct NoEnvAccessOutsideConfigRule;
 
 impl NoEnvAccessOutsideConfigRule {
@@ -67,6 +68,7 @@ impl NoEnvAccessOutsideConfigRule {
             ctx,
             diagnostics: Vec::new(),
             test_scope: TestScope::new(ctx.is_test_file()),
+            exempt_mod_scope: SuppressionScope::new(),
         };
 
         visitor.visit_file(file);
@@ -74,7 +76,7 @@ impl NoEnvAccessOutsideConfigRule {
     }
 }
 
-/// Returns true if the file path is a recognized configuration, CLI, manifest, metadata, or tool module.
+/// Returns true if the file path is a recognized configuration, CLI, manifest, metadata, secrets, or tool module.
 fn is_exempt_config_path(ctx: &LintContext<'_>) -> bool {
     if ctx.is_test_file() {
         return true;
@@ -86,12 +88,38 @@ fn is_exempt_config_path(ctx: &LintContext<'_>) -> bool {
         || path_str.contains("settings")
         || path_str.contains("manifest")
         || path_str.contains("metadata")
+        || path_str.contains("secret")
         || path_str.contains("env")
         || path_str.contains("tool")
 }
 
+/// Returns true if an inline module name represents an exempt configuration, CLI, secrets, or tool module.
+fn is_exempt_config_mod_name(mod_name: &str) -> bool {
+    matches!(
+        mod_name,
+        "config"
+            | "configs"
+            | "configuration"
+            | "cli"
+            | "settings"
+            | "manifest"
+            | "manifests"
+            | "metadata"
+            | "secret"
+            | "secrets"
+            | "env"
+            | "tool"
+            | "tools"
+    ) || mod_name.ends_with("_config")
+        || mod_name.ends_with("_settings")
+        || mod_name.ends_with("_manifest")
+        || mod_name.ends_with("_metadata")
+        || mod_name.ends_with("_secret")
+        || mod_name.ends_with("_secrets")
+}
+
 /// Visitor inspecting function call expressions for `std::env` access while tracking test scopes.
-#[derive(WithTestScope)]
+#[derive(WithTestScope, WithSuppressionScope)]
 struct EnvAccessVisitor<'a> {
     /// Lint context containing file path and coordinate mapping helpers.
     ctx: &'a LintContext<'a>,
@@ -99,13 +127,20 @@ struct EnvAccessVisitor<'a> {
     diagnostics: Vec<NoEnvAccessOutsideConfigDiagnostic>,
     /// Tracks active test scope across modules and test functions.
     test_scope: TestScope,
+    /// Tracks whether traversal is inside an exempt inline configuration or secrets module.
+    #[scope]
+    exempt_mod_scope: SuppressionScope,
 }
 
 impl<'ast> Visit<'ast> for EnvAccessVisitor<'_> {
     /// Tracks module scope and marks test scope active if annotated with `#[cfg(test)]`.
     fn visit_item_mod(&mut self, item_mod: &'ast syn::ItemMod) {
+        let mod_name = item_mod.ident.to_string().to_ascii_lowercase();
+        let in_exempt_mod = is_exempt_config_mod_name(&mod_name);
         self.with_test_mod(&item_mod.attrs, |this| {
-            visit::visit_item_mod(this, item_mod);
+            this.with_suppression(in_exempt_mod, |this| {
+                visit::visit_item_mod(this, item_mod);
+            });
         });
     }
 
@@ -118,7 +153,7 @@ impl<'ast> Visit<'ast> for EnvAccessVisitor<'_> {
 
     /// Inspects function calls outside test scopes and flags direct `std::env` queries.
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if !self.test_scope.is_in_test() {
+        if !self.test_scope.is_in_test() && !self.exempt_mod_scope.is_suppressed() {
             self.check_call_uncentralized_env_access(call);
         }
 
@@ -162,7 +197,7 @@ impl EnvAccessVisitor<'_> {
     "Direct invocation of 'std::env::{func_name}' outside configuration/CLI/tool modules. Parse environment parameters in a dedicated configuration layer."
 )]
 #[diagnostic(help(
-    "Parse environment variables in a centralized 'config.rs', 'manifest.rs', 'metadata.rs', 'cli.rs', or 'tool' module and pass explicit parameters."
+    "Parse environment variables in a centralized 'config.rs', 'manifest.rs', 'metadata.rs', 'secrets.rs', 'cli.rs', or 'tool' module and pass explicit parameters."
 ))]
 pub struct NoEnvAccessOutsideConfigDiagnostic {
     pub func_name: String,
@@ -268,6 +303,43 @@ fn reads_env_key() {
 }
 "#;
         let ctx = LintContext::new(Path::new("src/services/db.rs"), source);
+        let ast = syn::parse_file(source)?;
+        let diags = NoEnvAccessOutsideConfigRule.check_file(&ctx, &ast);
+
+        assert_that!(diags.is_empty(), is_true());
+        Ok(())
+    }
+
+    #[googletest::test]
+    fn permit_env_var_in_secrets_and_secret_files() -> Result<(), Box<dyn std::error::Error>> {
+        let source = r#"
+pub fn load() {
+    let _ = std::env::var("API_KEY");
+}
+"#;
+        for path in [
+            Path::new("src/secrets.rs"),
+            Path::new("src/secret/mod.rs"),
+            Path::new("src/app_secrets.rs"),
+        ] {
+            let ctx = LintContext::new(path, source);
+            let ast = syn::parse_file(source)?;
+            let diags = NoEnvAccessOutsideConfigRule.check_file(&ctx, &ast);
+            assert_that!(diags.is_empty(), is_true());
+        }
+        Ok(())
+    }
+
+    #[googletest::test]
+    fn permit_env_var_in_inline_secrets_module() -> Result<(), Box<dyn std::error::Error>> {
+        let source = r#"
+mod secrets {
+    pub fn load() {
+        let _ = std::env::var("API_KEY");
+    }
+}
+"#;
+        let ctx = LintContext::new(Path::new("src/lib.rs"), source);
         let ast = syn::parse_file(source)?;
         let diags = NoEnvAccessOutsideConfigRule.check_file(&ctx, &ast);
 
