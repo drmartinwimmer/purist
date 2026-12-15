@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.13.0](https://github.com/drmartinwimmer/purist/compare/purist-v0.12.0...purist-v0.13.0) (2026-12-14)
+
+
+### Features
+
+* **config:** detect ConfigFile attributes, nested config sections, and deserializing loaders ([9f5f30d](https://github.com/drmartinwimmer/purist/commit/9f5f30d850e20eef7df443e6de4485c367b873cc))
+* **config:** detect ConfigFile attributes, nested config sections, and deserializing loaders ([eb1c5d2](https://github.com/drmartinwimmer/purist/commit/eb1c5d253643948a37394df1c385fc8261d5d613))
+* **config:** support &lt;Subject&gt;Secrets naming and secrets modules ([4fc90d6](https://github.com/drmartinwimmer/purist/commit/4fc90d61f838ce2e3333d139edff586ac2793af8))
+* **config:** support &lt;Subject&gt;Secrets naming and secrets modules ([8d75fa2](https://github.com/drmartinwimmer/purist/commit/8d75fa260bf7f2001ff886f43792f14cd923e483))
+* **granular-visitor-hooks:** detect destructured Fields loops and manual AST item loops ([4d39e26](https://github.com/drmartinwimmer/purist/commit/4d39e26035d17357528ff209dcde1d5c40fbfda9))
+* **granular-visitor-hooks:** detect destructured Fields loops and manual AST item loops ([d9818bb](https://github.com/drmartinwimmer/purist/commit/d9818bb3247604d996b1c218809f90305efde029))
+* **prefer-scoped-closures:** detect insert/remove pairs in if-guard conditions ([bc4d17a](https://github.com/drmartinwimmer/purist/commit/bc4d17aad218949482e152ce461241e187b70802))
+* **prefer-scoped-closures:** detect insert/remove pairs in if-guard conditions ([0490437](https://github.com/drmartinwimmer/purist/commit/0490437afb94693625398283dbe409cd072c6fea))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * purist-derive bumped from 0.12.0 to 0.13.0
+
 ## [0.12.0](https://github.com/drmartinwimmer/purist/compare/purist-v0.11.0...purist-v0.12.0) (2026-11-17)
 
 
