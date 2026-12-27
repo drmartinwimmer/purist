@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "purist"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "annotate-snippets",
  "anstyle",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "purist-derive"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "heck",
  "proc-macro2",

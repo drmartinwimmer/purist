@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.13.1](https://github.com/drmartinwimmer/purist/compare/purist-v0.13.0...purist-v0.13.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **prefer_scoped_closures:** permit scoped-closure helper implementations ([c23767a](https://github.com/drmartinwimmer/purist/commit/c23767a4ad8575b3b18fbf9057c4f54079a4fac9))
+* **prefer_scoped_closures:** permit scoped-closure helper implementations ([1bab8dd](https://github.com/drmartinwimmer/purist/commit/1bab8dd40eb1b176138dd71cba07361760c0378e)), refs [#100](https://github.com/drmartinwimmer/purist/issues/100)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * purist-derive bumped from 0.13.0 to 0.13.1
+
 ## [0.13.0](https://github.com/drmartinwimmer/purist/compare/purist-v0.12.0...purist-v0.13.0) (2026-12-14)
 
 
